@@ -2,7 +2,7 @@ name: Telegram у Мою стрічку
 
 on:
   schedule:
-    - cron: "*/15 * * * *"   # кожні 15 хвилин (GitHub може запізнюватися на 5–30 хв)
+    - cron: "4,19,34,49 * * * *"   # кожні 15 хв, не на :00/:15 (там GitHub найчастіше пропускає запуски)
   workflow_dispatch:          # кнопка «Run workflow» для ручного запуску
     inputs:
       hours:
