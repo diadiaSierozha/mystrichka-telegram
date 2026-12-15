@@ -1,0 +1,47 @@
+name: Telegram у Мою стрічку
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"   # кожні 15 хвилин (GitHub може запізнюватися на 5–30 хв)
+  workflow_dispatch:          # кнопка «Run workflow» для ручного запуску
+    inputs:
+      hours:
+        description: "За скільки годин брати дописи каналів і груп (типово 3; більше — щоб дозаповнити)"
+        required: false
+        default: "3"
+
+permissions:
+  contents: read
+  actions: write   # лише для keep-alive: щоб розклад не вимкнувся через 60 днів
+
+concurrency:
+  group: telegram
+  cancel-in-progress: false
+
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install --quiet telethon==1.46.0 requests==2.32.3
+      - name: Зібрати й передати в таблицю
+        env:
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+          TG_SESSION: ${{ secrets.TG_SESSION }}
+          BRIDGE_URL: ${{ secrets.BRIDGE_URL }}
+          BRIDGE_KEY: ${{ secrets.BRIDGE_KEY }}
+          HOURS: ${{ github.event.inputs.hours || '3' }}
+          FRESH_MIN: "60"
+          FULL: ${{ github.event_name == 'workflow_dispatch' && '1' || '0' }}  # ручний запуск — завжди повний
+        run: python collect_tg.py
+      - name: Keep-alive (розклад не вимикається)
+        if: always()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/telegram.yml/enable" --silent
