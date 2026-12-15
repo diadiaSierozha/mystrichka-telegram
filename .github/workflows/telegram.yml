@@ -2,13 +2,17 @@ name: Telegram у Мою стрічку
 
 on:
   schedule:
-    - cron: "4,19,34,49 * * * *"   # кожні 15 хв, не на :00/:15 (там GitHub найчастіше пропускає запуски)
+    - cron: "4,19,34,49 * * * *"   # лише підхоплює наступний запуск; сам збір — у циклі нижче
   workflow_dispatch:          # кнопка «Run workflow» для ручного запуску
     inputs:
       hours:
         description: "За скільки годин брати дописи каналів і груп (типово 3; більше — щоб дозаповнити)"
         required: false
         default: "3"
+      loop_min:
+        description: "Скільки хвилин збирати циклом кожні 15 хв (0 — один прохід, 345 — як за розкладом)"
+        required: false
+        default: "0"
 
 permissions:
   contents: read
@@ -21,7 +25,7 @@ concurrency:
 jobs:
   collect:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 358
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -38,7 +42,18 @@ jobs:
           HOURS: ${{ github.event.inputs.hours || '3' }}
           FRESH_MIN: "60"
           FULL: ${{ github.event_name == 'workflow_dispatch' && '1' || '0' }}  # ручний запуск — завжди повний
-        run: python collect_tg.py
+          LOOP_MIN: ${{ github.event_name == 'workflow_dispatch' && (github.event.inputs.loop_min || '0') || '345' }}  # розклад: ~5 год 45 хв циклом
+        # GitHub часто пропускає запуски за розкладом, тому один запуск сам збирає кожні 15 хв
+        # (повний збір — раз на 2 год і першим проходом); ручний запуск — один прохід.
+        run: |
+          end=$((SECONDS + LOOP_MIN * 60)); first=1
+          while :; do
+            if [ "$first" = 1 ]; then FULL=1 python collect_tg.py || echo "прохід із помилкою"; first=0
+            else python collect_tg.py || echo "прохід із помилкою"; fi
+            [ $SECONDS -ge $end ] && break
+            sleep $(( 900 - $(date +%s) % 900 + 60 ))   # до наступної чверті години (+1 хв)
+            [ $SECONDS -ge $end ] && break
+          done
       - name: Keep-alive (розклад не вимикається)
         if: always()
         continue-on-error: true
