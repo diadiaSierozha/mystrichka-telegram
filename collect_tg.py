@@ -19,6 +19,7 @@
 CHAT_DAYS — за скільки днів брати активні розмови (типово 3); CHATS=0 — розмови не збирати;
 FRESH_MIN — легкий запуск: лише розмови з новим за стільки хвилин (повний — раз на 2 год або FULL=1);
 CHANNELS=0 — не дублювати дописи каналів у «Центр пам'яті» (аркуш «Telegram-канали», дія tgChannels).
+NEWS_URL / NEWS_KEY — «Новини Поділля»: новинні замітки з особистих чатів (з фото й колажем) → окрема таблиця (news.py).
 """
 import os
 import re
@@ -263,6 +264,13 @@ def main():
             fresh_min = 0
         if do_chats:
             conv, conv_chats = collect_chats(client, excluded, chat_days, fresh_min)
+        # «Новини Поділля» (з 17.12.2026): новинні замітки з особистих чатів → окрема таблиця (news.py)
+        if os.getenv("NEWS_URL") and os.getenv("NEWS_KEY"):
+            try:
+                import news
+                news.run(client, excluded)
+            except Exception as ex:
+                print(f"Новини: помилка ({type(ex).__name__}: {str(ex)[:120]})")
     added = send(items) if items else 0
     print(f"За {hours:g} год: чатів з новим — {chats}, повідомлень — {len(items)}, нових у таблиці — {added}")
     # ті самі дописи каналів — ще й у «Центр пам'яті», аркуш «Telegram-канали» (з 15.12.2026)

@@ -1,0 +1,185 @@
+"""Новини Поділля — частина збирача Telegram (з 17.12.2026). ЛИШЕ ЧИТАННЯ.
+
+Люди надсилають новини своїх громад в особисті повідомлення. Цей модуль у тому самому з'єднанні Telegram:
+  1. переглядає особисті діалоги з активністю за NEWS_HOURS годин;
+  2. бере вхідні повідомлення, схожі на новинну замітку (довгий текст + «новинні» слова);
+  3. додає фото, надіслані поруч (той самий альбом або ±30 хв від того самого відправника);
+  4. робить колаж для Viber (Pillow);
+  5. передає все в міст таблиці «Новини Поділля» (дія newsAdd). Що це справді новина і як її переписати,
+     вирішує вже хмарна routine Claude за правилами; рішення редактора («Не новина») вчать її далі.
+
+Нічого не надсилає, не позначає прочитаним. У журнал GitHub — лише кількості.
+Змінні: NEWS_URL, NEWS_KEY (секрети GitHub); NEWS_HOURS (типово 24), NEWS_MIN (мін. довжина тексту, 300).
+"""
+import base64
+import io
+import os
+import re
+from datetime import datetime, timedelta, timezone
+
+import requests
+from telethon.tl.types import User
+
+try:
+    from PIL import Image, ImageOps
+except ImportError:  # без Pillow — без фото, але новини йдуть
+    Image = None
+
+WORDS = re.compile(
+    r"відбул|відбув|провел|провод|громад|церкв|захід|заход|служін|служен|зустріч|свят|діт|учасник|"
+    r"богослуж|волонтер|програм|клуб|табір|табор|концерт|фестивал|ярмар|хрещ|запрошуєм|відбудет|"
+    r"молод|жіно|сімей|слідопит|дружболанд|конференц|пастор|біблі|збір|подяк|євангел",
+    re.I)
+TELEGRAM_SERVICE = 777000
+NEAR = timedelta(minutes=30)
+MERGE = timedelta(minutes=3)
+MAX_PHOTOS = 10
+SIDE = 1600
+
+
+def looks_like_news(text):
+    hits = len(set(m.group(0).lower()[:5] for m in WORDS.finditer(text)))
+    n = len(text)
+    return (n >= int(os.getenv("NEWS_MIN") or 300) and hits >= 2) or (n >= 700 and hits >= 1)
+
+
+def post(action, payload):
+    r = requests.post(os.environ["NEWS_URL"], json=dict(payload, key=os.environ["NEWS_KEY"], action=action), timeout=180)
+    r.raise_for_status()
+    res = r.json()
+    if not res.get("ok"):
+        raise RuntimeError(f"міст новин: {res.get('error')}")
+    return res
+
+
+def to_jpeg(data):
+    im = Image.open(io.BytesIO(data))
+    im = ImageOps.exif_transpose(im).convert("RGB")
+    im.thumbnail((SIDE, SIDE))
+    buf = io.BytesIO()
+    im.save(buf, "JPEG", quality=85)
+    return buf.getvalue(), im
+
+
+def fit(im, w, h):
+    return ImageOps.fit(im, (w, h), Image.LANCZOS)
+
+
+def collage(images):
+    """Колаж для Viber: 1 — як є; 2 — поруч; 3 — велике + два; 4 — 2×2; 5–6 — 3×2; 7–9 — 3×3."""
+    ims = images[:9]
+    n = len(ims)
+    if n == 0:
+        return None
+    W, G = 1600, 8
+    if n == 1:
+        canvas = ims[0]
+    elif n == 2:
+        cw, ch = (W - G) // 2, 1000
+        canvas = Image.new("RGB", (W, ch), "white")
+        for i, im in enumerate(ims):
+            canvas.paste(fit(im, cw, ch), (i * (cw + G), 0))
+    elif n == 3:
+        H = 1100
+        big_w = (W - G) * 3 // 5
+        sw, sh = W - G - big_w, (H - G) // 2
+        canvas = Image.new("RGB", (W, H), "white")
+        canvas.paste(fit(ims[0], big_w, H), (0, 0))
+        canvas.paste(fit(ims[1], sw, sh), (big_w + G, 0))
+        canvas.paste(fit(ims[2], sw, sh), (big_w + G, sh + G))
+    else:
+        cols = 2 if n == 4 else 3
+        rows = (n + cols - 1) // cols
+        if n in (5, 7, 8):  # щоб не було дірок — беремо повну сітку
+            rows = n // cols
+            ims = ims[:rows * cols]
+        cw = (W - G * (cols - 1)) // cols
+        ch = cw * 3 // 4
+        canvas = Image.new("RGB", (W, rows * ch + G * (rows - 1)), "white")
+        for i, im in enumerate(ims):
+            r, c = divmod(i, cols)
+            canvas.paste(fit(im, cw, ch), (c * (cw + G), r * (ch + G)))
+    buf = io.BytesIO()
+    canvas.save(buf, "JPEG", quality=85)
+    return buf.getvalue()
+
+
+def run(client, excluded):
+    hours = float(os.getenv("NEWS_HOURS") or 24)
+    now = datetime.now(timezone.utc)
+    since = now - timedelta(hours=hours)
+    ripe = now - timedelta(minutes=8)  # чекаємо 8 хв, щоб фото встигли дійти
+    cands = []
+    for d in client.iter_dialogs():
+        e = d.entity
+        if not isinstance(e, User) or e.bot or e.is_self or e.deleted or d.id == TELEGRAM_SERVICE:
+            continue
+        if d.id in excluded or d.folder_id == 1 or not d.date or d.date < since:
+            continue
+        try:
+            msgs = [m for m in client.iter_messages(e, limit=40) if m.date >= since - NEAR]
+        except Exception as ex:
+            print(f"новини: діалог пропущено ({type(ex).__name__})")
+            continue
+        msgs.sort(key=lambda m: m.date)
+        used = set()
+        for i, m in enumerate(msgs):
+            if m.out or m.id in used or m.date < since or m.date > ripe or m.action:
+                continue
+            text = (m.text or "").strip()
+            # довга замітка, розбита Telegram на кілька повідомлень, — склеюємо
+            j = i + 1
+            while j < len(msgs) and not msgs[j].out and msgs[j].text and not msgs[j].photo \
+                    and msgs[j].date - msgs[j - 1].date <= MERGE:
+                text += "\n\n" + msgs[j].text.strip()
+                used.add(msgs[j].id)
+                j += 1
+            if not looks_like_news(text):
+                continue
+            photos = [p for p in msgs if not p.out and p.photo and (
+                (m.grouped_id and p.grouped_id == m.grouped_id) or abs(p.date - m.date) <= NEAR)]
+            cands.append({"d": d, "e": e, "m": m, "text": text, "photos": photos[:MAX_PHOTOS]})
+
+    if not cands:
+        print("Новини: кандидатів немає")
+        return
+    ids = [f"tg_{c['d'].id}_{c['m'].id}" for c in cands]
+    dry = os.getenv("NEWS_DRY")  # локальна перевірка: нічого не надсилати, колажі — у папку
+    known = set() if dry else set(post("newsKnown", {"ids": ids}).get("known", []))
+    added = 0
+    for c, nid in zip(cands, ids):
+        if nid in known:
+            continue
+        jpgs, ims = [], []
+        if Image is not None:
+            for p in c["photos"]:
+                try:
+                    data = client.download_media(p, file=bytes)
+                    j, im = to_jpeg(data)
+                    jpgs.append(j)
+                    ims.append(im)
+                except Exception as ex:
+                    print(f"новини: фото пропущено ({type(ex).__name__})")
+        col = collage(ims) if len(ims) >= 2 else None
+        item = {
+            "id": nid,
+            "time": c["m"].date.astimezone(timezone.utc).isoformat(),
+            "source": "Telegram",
+            "author": c["d"].name or "",
+            "chat": "особисте",
+            "link": f"tg://openmessage?user_id={c['e'].id}&message_id={c['m'].id}",
+            "text": c["text"],
+            "photos": [base64.b64encode(j).decode() for j in jpgs],
+            "collage": base64.b64encode(col).decode() if col else "",
+        }
+        if dry:
+            os.makedirs(dry, exist_ok=True)
+            if col:
+                open(os.path.join(dry, nid + ".jpg"), "wb").write(col)
+            print(f"[перевірка] {item['author']}: фото {len(jpgs)}, {len(c['text'])} зн., «{c['text'][:70]}»")
+            continue
+        try:
+            added += int(post("newsAdd", {"item": item}).get("added", 0))
+        except Exception as ex:
+            print(f"новини: не передано ({type(ex).__name__})")
+    print(f"Новини: кандидатів — {len(cands)}, нових у таблиці — {added}")
