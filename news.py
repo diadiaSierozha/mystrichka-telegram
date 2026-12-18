@@ -9,7 +9,7 @@
      вирішує вже хмарна routine Claude за правилами; рішення редактора («Не новина») вчать її далі.
 
 Нічого не надсилає, не позначає прочитаним. У журнал GitHub — лише кількості.
-Змінні: NEWS_URL, NEWS_KEY (секрети GitHub); NEWS_HOURS (типово 24), NEWS_MIN (мін. довжина тексту, 300).
+Змінні: NEWS_URL, NEWS_KEY (секрети GitHub); NEWS_HOURS (типово 24). Довжина тексту не важлива — ознаки: слова-події, громада, назви міст Поділля.
 """
 import base64
 import io
@@ -25,10 +25,20 @@ try:
 except ImportError:  # без Pillow — без фото, але новини йдуть
     Image = None
 
+# Сильні ознаки новини: досить одного слова, довжина не важлива (буває 1–2 слова від служителя).
+STRONG = re.compile(
+    r"відбул|відбув|відбудет|провел|провод|служін|служен|богослуж|хрещ|громад|церкв|конференц|"
+    r"захід|заход|фестивал|табір|табор|концерт|слідопит|дружболанд|євангел|запрошуєм",
+    re.I)
+# Міста й села Поділля (Хмельниччина, Вінниччина) — назва місця теж ознака.
+PLACES = re.compile(
+    r"Хмельницьк|Вінниц|Шепетівк|Полонн|Кам.янц|Кам.янець|Старокостянтин|Нетішин|Славут|Ізяслав|Красил|"
+    r"Волочиськ|Летичів|Деражн|Дунаївц|Городк|Городок|Жмеринк|Могилів|Козятин|Гайсин|Ладижин|Тульчин|"
+    r"Хмільник|Калинівк|Ямпол|Ямпіл|Немирів|Бершад|Роговичі|Теофіпол|Чемерівц|Віньковц|Ярмолинц|Погребищ",
+    re.I)
+# Слабкі ознаки: потрібно два різних слова або фото поруч.
 WORDS = re.compile(
-    r"відбул|відбув|провел|провод|громад|церкв|захід|заход|служін|служен|зустріч|свят|діт|учасник|"
-    r"богослуж|волонтер|програм|клуб|табір|табор|концерт|фестивал|ярмар|хрещ|запрошуєм|відбудет|"
-    r"молод|жіно|сімей|слідопит|дружболанд|конференц|пастор|біблі|збір|подяк|євангел",
+    r"зустріч|свят|діт|учасник|волонтер|програм|клуб|ярмар|молод|жіно|сімей|пастор|біблі|збір|подяк",
     re.I)
 TELEGRAM_SERVICE = 777000
 NEAR = timedelta(minutes=30)
@@ -37,10 +47,14 @@ MAX_PHOTOS = 10
 SIDE = 1600
 
 
-def looks_like_news(text):
+def looks_like_news(text, with_photo=False):
+    """Схоже на новину? Довжина не важлива — дивимося на слова (остаточно вирішує хмарний редактор)."""
+    if not text:
+        return False
+    if STRONG.search(text) or PLACES.search(text):
+        return True
     hits = len(set(m.group(0).lower()[:5] for m in WORDS.finditer(text)))
-    n = len(text)
-    return (n >= int(os.getenv("NEWS_MIN") or 300) and hits >= 2) or (n >= 700 and hits >= 1)
+    return hits >= 2 or (with_photo and hits >= 1)
 
 
 def post(action, payload):
@@ -134,10 +148,10 @@ def run(client, excluded):
                 text += "\n\n" + msgs[j].text.strip()
                 used.add(msgs[j].id)
                 j += 1
-            if not looks_like_news(text):
-                continue
             photos = [p for p in msgs if not p.out and p.photo and (
                 (m.grouped_id and p.grouped_id == m.grouped_id) or abs(p.date - m.date) <= NEAR)]
+            if not looks_like_news(text, bool(photos)):
+                continue
             cands.append({"d": d, "e": e, "m": m, "text": text, "photos": photos[:MAX_PHOTOS]})
 
     if not cands:
