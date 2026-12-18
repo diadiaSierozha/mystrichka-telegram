@@ -40,6 +40,9 @@ PLACES = re.compile(
 WORDS = re.compile(
     r"зустріч|свят|діт|учасник|волонтер|програм|клуб|ярмар|молод|жіно|сімей|пастор|біблі|збір|подяк",
     re.I)
+# Наш кінцевий канал «Новини Поділля» (туди публікує сам користувач) — звідти нічого не беремо,
+# ні діалог із такою назвою, ні переслане з нього.
+OWN = re.compile(r"Новини\s+Поділл|novyny_podill", re.I)
 TELEGRAM_SERVICE = 777000
 NEAR = timedelta(minutes=30)
 MERGE = timedelta(minutes=3)
@@ -130,6 +133,8 @@ def run(client, excluded):
             continue
         if d.id in excluded or d.folder_id == 1 or not d.date or d.date < since:
             continue
+        if OWN.search(d.name or ""):  # наш кінцевий канал «Новини Поділля» — звідти не беремо
+            continue
         try:
             msgs = [m for m in client.iter_messages(e, limit=40) if m.date >= since - NEAR]
         except Exception as ex:
@@ -140,6 +145,12 @@ def run(client, excluded):
         for i, m in enumerate(msgs):
             if m.out or m.id in used or m.date < since or m.date > ripe or m.action:
                 continue
+            fw = m.forward
+            if fw is not None:
+                src = getattr(fw, "chat", None)
+                name = (getattr(src, "title", "") or "") + " " + (getattr(src, "username", "") or "")
+                if OWN.search(name + " " + (getattr(fw, "from_name", "") or "")):
+                    continue
             text = (m.text or "").strip()
             # довга замітка, розбита Telegram на кілька повідомлень, — склеюємо
             j = i + 1
