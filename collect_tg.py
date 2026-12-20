@@ -231,6 +231,77 @@ def collect_chats(client, excluded, days, fresh_min=0):
     return items, chats
 
 
+# Групи, які для користувача так само важливі, як особисті (з 20.12.2026).
+PRIORITY_GROUPS = re.compile(r"(?i)(пастор\s*пк|пастори\s+хмельнич|пастори\s+хмельниц)")
+UNREAD_MSGS = 4          # скільки останніх непрочитаних повідомлень показати
+UNREAD_MAX_TEXT = 500
+
+
+def collect_unread(client, excluded):
+    """Непрочитане в акаунті (з 20.12.2026): особисті розмови з людьми й групи «Пастор ПК» / «Пастори Хмельниччини»,
+    де Telegram показує непрочитані (або позначку «непрочитане»). Лише читання — нічого не позначає прочитаним.
+    Повертає повний знімок (і порожній — щоб стрічка знала: непрочитаного немає)."""
+    out = []
+    for d in client.iter_dialogs():
+        e = d.entity
+        if d.id in excluded or d.id == TELEGRAM_SERVICE:
+            continue
+        name = d.name or person_name(e)
+        if isinstance(e, User):
+            if e.bot or e.is_self or e.deleted or getattr(e, "support", False):
+                continue
+            kind = "особисте"
+            if d.folder_id == 1:
+                continue  # архів — свідомо відкладене
+        elif (isinstance(e, Chat) or (isinstance(e, Channel) and e.megagroup)) and PRIORITY_GROUPS.search(name or ""):
+            kind = "група"
+        else:
+            continue
+        marked = bool(getattr(d.dialog, "unread_mark", False))
+        if d.unread_count <= 0 and not marked:
+            continue
+        read_max = getattr(d.dialog, "read_inbox_max_id", 0) or 0
+        msgs = []
+        try:
+            for m in client.iter_messages(e, limit=max(UNREAD_MSGS, 1) * 3):
+                if m.out or m.action:
+                    continue
+                if m.id <= read_max and not marked:
+                    break
+                text = (m.text or "").strip()
+                mark = media_mark_full(m)
+                text = (mark + " " + text).strip() if mark else text
+                if not text:
+                    continue
+                if len(text) > UNREAD_MAX_TEXT:
+                    text = text[:UNREAD_MAX_TEXT] + " …"
+                who = name if kind == "особисте" else (person_name(m.sender) or m.post_author or name)
+                msgs.append({"time": m.date.astimezone(timezone.utc).isoformat(), "author": who,
+                             "text": mask(text), "id": f"{d.id}_{m.id}"})
+                if len(msgs) >= UNREAD_MSGS:
+                    break
+        except Exception as ex:
+            print(f"непрочитане: розмову пропущено ({type(ex).__name__})")
+        if not msgs:
+            continue
+        out.append({"chat": name or "", "kind": kind, "count": max(d.unread_count, len(msgs)),
+                    "time": msgs[0]["time"], "id": msgs[0]["id"], "msgs": msgs})
+    return out
+
+
+def send_unread(items):
+    """Знімок непрочитаного — одним запитом (міст замінює попередній знімок)."""
+    url, key = os.environ["BRIDGE_URL"], os.environ["BRIDGE_KEY"]
+    r = requests.post(url, json={"key": key, "action": "tgUnread", "items": items[:40],
+                                 "checked": datetime.now(timezone.utc).isoformat()}, timeout=120)
+    r.raise_for_status()
+    res = r.json()
+    if not res.get("ok"):
+        print(f"Непрочитане: міст відповів {res.get('error')} (ймовірно, ще не оновлений)")
+        return False
+    return True
+
+
 def send(items, action="tgAdd"):
     url, key = os.environ["BRIDGE_URL"], os.environ["BRIDGE_KEY"]
     added = 0
@@ -264,6 +335,13 @@ def main():
             fresh_min = 0
         if do_chats:
             conv, conv_chats = collect_chats(client, excluded, chat_days, fresh_min)
+        # Непрочитане (особисті + «Пастор ПК», «Пастори Хмельниччини») — щоразу, кожні 15 хв (з 20.12.2026).
+        unread = None
+        if os.getenv("UNREAD", "1") != "0":
+            try:
+                unread = collect_unread(client, excluded)
+            except Exception as ex:
+                print(f"Непрочитане: помилка ({type(ex).__name__})")
         # «Новини Поділля» (з 17.12.2026): новинні замітки з особистих чатів → окрема таблиця (news.py)
         if os.getenv("NEWS_URL") and os.getenv("NEWS_KEY"):
             try:
@@ -279,6 +357,13 @@ def main():
         for it in chan:
             it["text"] = mask(it["text"])
         print(f"Канали в Центр пам'яті: дописів — {len(chan)}, нових у таблиці — {send(chan, 'tgChannels')}")
+    if unread is not None:
+        try:
+            ok = send_unread(unread)
+        except Exception as ex:
+            ok = False
+            print(f"Непрочитане: не надіслано ({type(ex).__name__})")
+        print(f"Непрочитане: розмов — {len(unread)}" + ("" if ok else " (не прийнято)"))
     if do_chats:
         conv_added = send(conv, "tgChats") if conv else 0
         scope = f"з новим за {fresh_min:g} хв" if fresh_min else f"за {chat_days:g} дн. (повний)"
