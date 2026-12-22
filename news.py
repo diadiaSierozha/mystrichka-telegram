@@ -10,6 +10,11 @@
 
 Нічого не надсилає, не позначає прочитаним. У журнал GitHub — лише кількості.
 Змінні: NEWS_URL, NEWS_KEY (секрети GitHub); NEWS_HOURS (типово 24). Довжина тексту не важлива — ознаки: слова-події, громада, назви міст Поділля.
+
+З 22.12.2026 — ще й робочі групи (GROUPS нижче, напр. «ВДС Поділля»): двічі на день (о 9 і 19 за Києвом)
+повідомлення, схожі на звіт про захід, ідуть у таблицю зі статусом «кандидат» — це ще не новина:
+користувач спершу питає автора (кнопки «До повідомлення» / «Написати автору» в додатку), а тоді натискає
+«Це новина» (статус «нове» → редактор переписує) або «Не новина».
 """
 import base64
 import io
@@ -18,6 +23,8 @@ import re
 from datetime import datetime, timedelta, timezone
 
 import requests
+from zoneinfo import ZoneInfo
+
 from telethon.tl.types import User
 
 try:
@@ -44,6 +51,10 @@ WORDS = re.compile(
 # ні діалог із такою назвою, ні переслане з нього.
 OWN = re.compile(r"Новини\s+Поділл|novyny_podill", re.I)
 TELEGRAM_SERVICE = 777000
+# Робочі групи, де люди пишуть про проведені заходи (назва групи — регулярний вираз).
+GROUPS = [r"ВДС\s+Поділля"]
+GROUP_HOURS = (9, 19)   # двічі на день, за Києвом
+GROUP_WINDOW = timedelta(hours=26)  # з запасом: GitHub інколи пропускає запуски, дублі відсіює міст
 NEAR = timedelta(minutes=30)
 MERGE = timedelta(minutes=3)
 MAX_PHOTOS = 10
@@ -58,6 +69,69 @@ def looks_like_news(text, with_photo=False):
         return True
     hits = len(set(m.group(0).lower()[:5] for m in WORDS.finditer(text)))
     return hits >= 2 or (with_photo and hits >= 1)
+
+
+def group_news(text, with_photo):
+    """У групі багато розмов, тож суворіше: сильна ознака + (фото, ще одне слово чи довгий текст) або 3 слабкі."""
+    if not text or len(text) < 40:
+        return False
+    strong = bool(STRONG.search(text) or PLACES.search(text))
+    hits = len(set(m.group(0).lower()[:5] for m in WORDS.finditer(text)))
+    return (strong and (with_photo or hits >= 1 or len(text) >= 200)) or hits >= 3
+
+
+def person(u):
+    if u is None:
+        return ""
+    return (" ".join(x for x in [getattr(u, "first_name", ""), getattr(u, "last_name", "")] if x)
+            or getattr(u, "title", "") or "").strip()
+
+
+def group_cands(client):
+    """Кандидати з робочих груп: лише двічі на день (або NEWS_GROUPS_NOW=1 для перевірки)."""
+    if not os.getenv("NEWS_GROUPS_NOW") and datetime.now(ZoneInfo("Europe/Kyiv")).hour not in GROUP_HOURS:
+        return []
+    now = datetime.now(timezone.utc)
+    since, ripe = now - GROUP_WINDOW, now - timedelta(minutes=8)
+    out = []
+    for d in client.iter_dialogs():
+        if not (d.is_group and any(re.search(g, d.name or "", re.I) for g in GROUPS)):
+            continue
+        if not d.date or d.date < since:
+            continue
+        try:
+            msgs = [m for m in client.iter_messages(d.entity, limit=300) if m.date >= since - NEAR]
+        except Exception as ex:
+            print(f"новини: групу пропущено ({type(ex).__name__})")
+            continue
+        msgs.sort(key=lambda m: m.date)
+        used = set()
+        internal = str(d.id).replace("-100", "", 1)
+        for i, m in enumerate(msgs):
+            if m.out or m.id in used or m.date < since or m.date > ripe or m.action or not m.sender_id:
+                continue
+            text = (m.text or "").strip()
+            j = i + 1
+            while j < len(msgs) and msgs[j].sender_id == m.sender_id and msgs[j].text and not msgs[j].photo \
+                    and msgs[j].date - msgs[j - 1].date <= MERGE:
+                text += "\n\n" + msgs[j].text.strip()
+                used.add(msgs[j].id)
+                j += 1
+            photos = [p for p in msgs if p.sender_id == m.sender_id and p.photo and (
+                (m.grouped_id and p.grouped_id == m.grouped_id) or abs(p.date - m.date) <= NEAR)]
+            if not group_news(text, bool(photos)):
+                continue
+            used.update(p.id for p in photos)
+            try:
+                who = person(m.sender or client.get_entity(m.sender_id))
+            except Exception:
+                who = ""
+            out.append({"id": f"tgg_{d.id}_{m.id}", "m": m, "text": text, "photos": photos[:MAX_PHOTOS],
+                        "author": who or "учасник групи", "chat": d.name or "група",
+                        "link": f"https://t.me/c/{internal}/{m.id}",
+                        "authorLink": f"tg://user?id={m.sender_id}", "status": "кандидат"})
+    print(f"Новини: у групах кандидатів — {len(out)}")
+    return out
 
 
 def post(action, payload):
@@ -163,12 +237,18 @@ def run(client, excluded):
                 (m.grouped_id and p.grouped_id == m.grouped_id) or abs(p.date - m.date) <= NEAR)]
             if not looks_like_news(text, bool(photos)):
                 continue
-            cands.append({"d": d, "e": e, "m": m, "text": text, "photos": photos[:MAX_PHOTOS]})
+            cands.append({"id": f"tg_{d.id}_{m.id}", "m": m, "text": text, "photos": photos[:MAX_PHOTOS],
+                          "author": d.name or "", "chat": "особисте",
+                          "link": f"tg://openmessage?user_id={e.id}&message_id={m.id}"})
 
+    try:
+        cands += group_cands(client)
+    except Exception as ex:
+        print(f"новини: групи пропущено ({type(ex).__name__})")
     if not cands:
         print("Новини: кандидатів немає")
         return
-    ids = [f"tg_{c['d'].id}_{c['m'].id}" for c in cands]
+    ids = [c["id"] for c in cands]
     dry = os.getenv("NEWS_DRY")  # локальна перевірка: нічого не надсилати, колажі — у папку
     known = set() if dry else set(post("newsKnown", {"ids": ids}).get("known", []))
     added = 0
@@ -190,9 +270,11 @@ def run(client, excluded):
             "id": nid,
             "time": c["m"].date.astimezone(timezone.utc).isoformat(),
             "source": "Telegram",
-            "author": c["d"].name or "",
-            "chat": "особисте",
-            "link": f"tg://openmessage?user_id={c['e'].id}&message_id={c['m'].id}",
+            "author": c["author"],
+            "chat": c["chat"],
+            "link": c["link"],
+            "authorLink": c.get("authorLink", ""),
+            "status": c.get("status", "нове"),
             "text": c["text"],
             "photos": [base64.b64encode(j).decode() for j in jpgs],
             "collage": base64.b64encode(col).decode() if col else "",
