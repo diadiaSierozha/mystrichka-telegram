@@ -349,6 +349,13 @@ def main():
                 news.run(client, excluded)
             except Exception as ex:
                 print(f"Новини: помилка ({type(ex).__name__}: {str(ex)[:120]})")
+        # Аудіокниги (з 29.12.2026): раз на тиждень нові розділи → закрита бібліотека плеєра (books.py); питаємо міст лише на повних проходах
+        if fresh_min == 0 and os.getenv("BOOKS_URL") and os.getenv("BOOKS_KEY"):
+            try:
+                import books
+                books.run(client)
+            except Exception as ex:
+                print(f"Книги: помилка ({type(ex).__name__})")
     added = send(items) if items else 0
     print(f"За {hours:g} год: чатів з новим — {chats}, повідомлень — {len(items)}, нових у таблиці — {added}")
     # ті самі дописи каналів — ще й у «Центр пам'яті», аркуш «Telegram-канали» (з 15.12.2026)
