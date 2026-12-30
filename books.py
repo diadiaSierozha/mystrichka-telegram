@@ -8,6 +8,7 @@ import os
 import re
 import subprocess
 import tempfile
+import time
 
 import requests
 
@@ -73,6 +74,25 @@ def seconds(path):
     return int(m[1]) * 3600 + int(m[2]) * 60 + float(m[3]) if m else 0
 
 
+def download(client, entity, m, tmp, tries=3):
+    """Файл із Telegram; після збою — перепідключення й нова спроба. None — не вдалося."""
+    for i in range(tries):
+        try:
+            path = client.download_media(m, file=os.path.join(tmp, f"a{i}" + (m.file.ext or ".mp3")))
+            if path and os.path.getsize(path) == m.file.size:
+                return path
+        except Exception as ex:
+            print(f"Книги: файл не завантажився ({type(ex).__name__}), спроба {i + 1}", flush=True)
+        time.sleep(10 * (i + 1))
+        try:
+            client.disconnect()
+            client.connect()
+            m = client.get_messages(entity, ids=m.id) or m
+        except Exception as ex:
+            print(f"Книги: перепідключення не вдалося ({type(ex).__name__})", flush=True)
+    return None
+
+
 def upload(path, meta, chapter):
     size = os.path.getsize(path)
     url = call("uploadStart", name=chapter["title"] + ".mp3", size=size, **meta)["url"]
@@ -101,7 +121,7 @@ def run(client):
     msgs = {h[1] for h in cfg["have"]}
     nums = {(h[0], h[2], h[3]) for h in cfg["have"]}
     catalog = None
-    found = added = 0
+    found = added = failed = 0
     for top, m in audio:
         if top in skip or m.id in msgs or top not in topics:
             continue
@@ -121,7 +141,10 @@ def run(client):
             print(top, n, part, "|", title, "|", m.file.name)
             continue
         with tempfile.TemporaryDirectory() as tmp:
-            path = client.download_media(m, file=os.path.join(tmp, "a" + (m.file.ext or ".mp3")))
+            path = download(client, entity, m, tmp)
+            if not path:   # Telegram не віддав файл — не зупиняємось, повернемось до нього наступним проходом
+                failed += 1
+                continue
             if m.file.mime_type != "audio/mpeg":
                 path = to_mp3(path)
             dur = m.file.duration or seconds(path)
@@ -130,6 +153,8 @@ def run(client):
                 added += 1
         if os.getenv("BOOKS_VERBOSE"):
             print("додано", top, title, flush=True)
-    if not os.getenv("BOOKS_DRY"):
+    # Частину не вдалося, але щось додалося → «перевірено» не ставимо: наступний повний прохід дозавантажить і тоді повідомить.
+    if not os.getenv("BOOKS_DRY") and not (failed and added):
         call("finish")
-    print(f"Книги: нових розділів — {found}, додано — {added}")
+    print(f"Книги: нових розділів — {found}, додано — {added}, не вдалося завантажити — {failed}")
+    return failed
