@@ -105,6 +105,7 @@ def upload(path, meta, chapter):
 def run(client):
     cfg = call("config")
     if not (cfg["due"] or os.getenv("BOOKS_NOW") or os.getenv("BOOKS_DRY")):
+        print("Книги: цього тижня вже перевірено")
         return
     entity = client.get_entity(cfg["channel"])
     topics, audio = {}, []
