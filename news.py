@@ -3,7 +3,8 @@
 Люди надсилають новини своїх громад в особисті повідомлення. Цей модуль у тому самому з'єднанні Telegram:
   1. переглядає особисті діалоги з активністю за NEWS_HOURS годин;
   2. бере вхідні повідомлення, схожі на новинну замітку (довгий текст + «новинні» слова);
-  3. додає фото, надіслані поруч (той самий альбом або ±30 хв від того самого відправника);
+  3. додає фото саме цього тексту: свій альбом, своє фото з підписом, фото без підпису — найближчому
+     за часом тексту (для пересланого — за часом оригіналу); сумнівне — з позначкою «перевірте фото»;
   4. робить колаж для Viber (Pillow);
   5. передає все в міст таблиці «Новини Поділля» (дія newsAdd). Що це справді новина і як її переписати,
      вирішує вже хмарна routine Claude за правилами; рішення редактора («Не новина») вчать її далі.
@@ -61,6 +62,63 @@ MAX_PHOTOS = 10
 SIDE = 1600
 
 
+TIE = timedelta(seconds=60)  # дві новини ближче за хвилину одна від одної — фото між ними не розділити впевнено
+
+
+def when(m):
+    """Час повідомлення; для пересланого — час оригіналу (так розрізняються кілька пересланих разом дописів)."""
+    fw = m.forward
+    return fw.date if fw is not None and getattr(fw, "date", None) else m.date
+
+
+def own_photos(msgs, anchor, same):
+    """Фото, що належать саме цьому тексту.
+
+    Раніше брали всі фото автора за 30 хв, і кілька новин, надісланих підряд, отримували фото одна одної.
+    Тепер: альбом із підписом — лише свій альбом; фото з підписом — своє; фото й альбоми без підпису
+    дістаються найближчому за часом тексту того самого автора. Якщо два тексти майже однаково близько —
+    фото віддаємо ближчому, але позначаємо новину «перевірте фото» (не змішуємо мовчки).
+    Повертає (фото, сумнівно).
+    """
+    if anchor.grouped_id:
+        return sorted((p for p in msgs if p.photo and p.grouped_id == anchor.grouped_id), key=lambda p: p.id), False
+    mine = [p for p in msgs if same(p)]
+    # продовження довгої замітки (Telegram розбив її на кілька повідомлень) — не окремий текст
+    cont, prev = set(), None
+    for a in mine:
+        if prev is not None and a.text and not a.photo and prev.text and not prev.photo \
+                and a.date - prev.date <= MERGE and when(a) - when(prev) <= MERGE:
+            cont.add(a.id)
+        prev = a
+    anchors = [a for a in mine if (a.text or "").strip() and not a.action and a.id not in cont]
+    owned = {a.grouped_id for a in anchors if a.grouped_id}
+    units = {}
+    for p in mine:
+        if not p.photo or (p.text or "").strip() or (p.grouped_id and p.grouped_id in owned):
+            continue
+        units.setdefault(p.grouped_id or ("one", p.id), []).append(p)
+    photos = [anchor] if anchor.photo else []
+    doubt = False
+    for unit in units.values():
+        u = unit[0]
+        near = sorted(
+            ((abs(when(u) - when(a)), abs(u.id - a.id), a) for a in anchors
+             if abs(u.date - a.date) <= NEAR and abs(when(u) - when(a)) <= NEAR),
+            key=lambda x: (x[0], x[1]))
+        if not near or near[0][2].id != anchor.id:
+            if len(near) > 1 and near[1][2].id == anchor.id and near[1][0] - near[0][0] < TIE:
+                doubt = True  # могли б бути й наші — позначаємо й цю новину
+            continue
+        photos += unit
+        if len(near) > 1 and near[1][0] - near[0][0] < TIE:
+            doubt = True
+    photos.sort(key=lambda p: p.id)
+    return photos, doubt
+
+
+DOUBT_NOTE = "\n\n[Збирач: кілька новин цього автора надійшли майже одночасно — перевірте, чи фото саме до цієї новини]"
+
+
 def looks_like_news(text, with_photo=False):
     """Схоже на новину? Довжина не важлива — дивимося на слова (остаточно вирішує хмарний редактор)."""
     if not text:
@@ -113,12 +171,13 @@ def group_cands(client):
             text = (m.text or "").strip()
             j = i + 1
             while j < len(msgs) and msgs[j].sender_id == m.sender_id and msgs[j].text and not msgs[j].photo \
-                    and msgs[j].date - msgs[j - 1].date <= MERGE:
+                    and msgs[j].date - msgs[j - 1].date <= MERGE and when(msgs[j]) - when(msgs[j - 1]) <= MERGE:
                 text += "\n\n" + msgs[j].text.strip()
                 used.add(msgs[j].id)
                 j += 1
-            photos = [p for p in msgs if p.sender_id == m.sender_id and p.photo and (
-                (m.grouped_id and p.grouped_id == m.grouped_id) or abs(p.date - m.date) <= NEAR)]
+            photos, doubt = own_photos(msgs, m, lambda p, s=m.sender_id: p.sender_id == s and not p.out)
+            if doubt:
+                text += DOUBT_NOTE
             if not group_news(text, bool(photos)):
                 continue
             used.update(p.id for p in photos)
@@ -229,12 +288,13 @@ def run(client, excluded):
             # довга замітка, розбита Telegram на кілька повідомлень, — склеюємо
             j = i + 1
             while j < len(msgs) and not msgs[j].out and msgs[j].text and not msgs[j].photo \
-                    and msgs[j].date - msgs[j - 1].date <= MERGE:
+                    and msgs[j].date - msgs[j - 1].date <= MERGE and when(msgs[j]) - when(msgs[j - 1]) <= MERGE:
                 text += "\n\n" + msgs[j].text.strip()
                 used.add(msgs[j].id)
                 j += 1
-            photos = [p for p in msgs if not p.out and p.photo and (
-                (m.grouped_id and p.grouped_id == m.grouped_id) or abs(p.date - m.date) <= NEAR)]
+            photos, doubt = own_photos(msgs, m, lambda p: not p.out)
+            if doubt:
+                text += DOUBT_NOTE
             if not looks_like_news(text, bool(photos)):
                 continue
             cands.append({"id": f"tg_{d.id}_{m.id}", "m": m, "text": text, "photos": photos[:MAX_PHOTOS],
